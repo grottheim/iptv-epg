@@ -10,7 +10,6 @@ Körs av en timer på servern.  Användning:  python3 nhl.py
 """
 import json
 import re
-import time
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -73,6 +72,8 @@ TV_CHANNELS = [
     # MSG Sportsnet 2 (t.ex. Devils när MSGSN visar Islanders) heter "MSG 2 PLUS" hos leverantören
     # (kontrollerat med stillbild 2026-11-26).
     (("MSGSN2",), r"^US\| MSG 2 PLUS HD"),
+    # Monumental 2 (Capitals när Monumental sänder Wizards) heter "MONUMENTAL SPORTS NETWORK ALTERNATE".
+    (("MNMT2",), r"^TV\| MONUMENTAL SPORTS NETWORK ALTERNATE"),
 ]
 # Matchfeeds hos leverantören; bästa källan först. Kategorier blandas för att reserverna ska vara oberoende.
 # NHL-paketets flöden (NHL | 01 …) visar "Commercial Break" i pauserna och hamnar därför efter de andra.
@@ -120,37 +121,15 @@ def archive_fields(days):
 # Lokala tv-stationer (inte sportkanaler); de läggs sist bland en matchs tv-kanaler.
 LOCAL_TV = {"KONG", "KING", "KTVD", "KUSA", "KSTP", "KTTV", "Utah16", "KDFI", "SCRIPPS:VGK", "SCRIPPS:FLA"}
 # Tablå för kanaler där leverantören saknar EPG-id (MSG Sportsnet hette tidigare MSG Plus).
-# Bildkontrollen (verify.py): resultat, PID för en pågående stillbild och när en ström senast startades.
-VERIFY_FILE = SERVE / "verify.json"
-GRAB_PID_FILE = SERVE / "verify.pid"
-VIEWING_FILE = SERVE / "viewing"
-VERIFY_VALID_MIN = 40                          # så länge ett resultat från bildkontrollen gäller
-# Kanaler utan egen NHL-kod som ibland sänder matcher (MSG:s extrakanaler). Bildkontrollen avgör vilken
-# match de visar; utan bekräftelse används de inte.
-POOL = [r"^TV\| MSG (ALT-\d|SPORTSNET)\b"]
-
-
-def in_pool(name):
-    return any(re.search(rx, name.strip()) for rx in POOL)
-
-
-def verified(now=None):
-    """stream_id -> (spel-id, säker) som bildkontrollen sett kanalen visa. Kräver färska resultat och antingen
-    båda lagen på skylten (säker) eller två kontroller i rad som säger samma match."""
-    try:
-        checks = json.loads(VERIFY_FILE.read_text()).get("checks", {})
-    except (OSError, ValueError):
-        return {}
-    now = now or time.time()
-    out = {}
-    for sid, cs in checks.items():
-        fresh = [c for c in cs if now - c["at"] < VERIFY_VALID_MIN * 60]
-        if not fresh or not fresh[-1].get("game"):
-            continue
-        last = fresh[-1]
-        if last.get("sure") or (len(fresh) >= 2 and fresh[-2].get("game") == last["game"]):
-            out[int(sid)] = (last["game"], bool(last.get("sure")))
-    return out
+# Leverantörens tablåer (serverns egna byggen) som söks igenom efter matcherna, för kanaler som sänder en
+# match utan att NHL:s lista säger det, och för kanaler som enligt sin tablå visar en annan match.
+LOCAL_EPG_FILES = [SERVE / "epg" / "epg-us.xml.gz", SERVE / "epg" / "epg-ca.xml.gz"]
+EPG_INDEX_FILE = SERVE / "epg_nhl_index.json"
+NHL_TEAMS = ["DUCKS", "BRUINS", "SABRES", "FLAMES", "HURRICANES", "BLACKHAWKS", "AVALANCHE", "BLUE JACKETS",
+             "STARS", "RED WINGS", "OILERS", "PANTHERS", "KINGS", "WILD", "CANADIENS", "PREDATORS", "DEVILS",
+             "ISLANDERS", "RANGERS", "SENATORS", "FLYERS", "PENGUINS", "SHARKS", "KRAKEN", "BLUES", "LIGHTNING",
+             "MAPLE LEAFS", "CANUCKS", "GOLDEN KNIGHTS", "CAPITALS", "JETS", "MAMMOTH"]
+EPG_BEFORE_MIN, EPG_AFTER_MIN = 60, 30          # programmets start får ligga så nära matchstarten
 
 
 EPG_FALLBACK = {"MSGSN": "MadisonSquareGardenPlus.us", "ALT2": "AltitudeSports2.us", "KTVD": "MYKTVD.us"}
@@ -363,6 +342,147 @@ def shows_other(t, game):
     return not any(HOCKEY_WORDS.search(txt) or any(f" {n} " in clean(txt) for n in teams) for txt in texts)
 
 
+def epg_index():
+    """NHL-programmen i USA:s och Kanadas tablåer som [kanal-id, start (ISO), text], sparade per filernas
+    ändringstid så att de stora filerna bara läses när de byggts om (två gånger per dygn)."""
+    files = [f for f in LOCAL_EPG_FILES if f.exists()]
+    key = [[f.name, f.stat().st_mtime] for f in files]
+    if epg_index.cache is not None and epg_index.cache[0] == key:
+        return epg_index.cache[1]
+    try:
+        saved = json.loads(EPG_INDEX_FILE.read_text())
+        if saved.get("key") == key:
+            epg_index.cache = (key, saved["progs"])
+            epg_names.cache = saved.get("names", {})
+            return saved["progs"]
+    except (OSError, ValueError):
+        pass
+    import gzip
+    progs, names = [], {}
+    for f in files:
+        try:
+            with gzip.open(f) as src:
+                context = ET.iterparse(src, events=("start", "end"))
+                _, root = next(context)
+                for event, el in context:
+                    if event != "end":
+                        continue
+                    if el.tag == "channel":
+                        names[el.get("id")] = el.findtext("display-name") or ""
+                        root.clear()
+                        continue
+                    if el.tag != "programme":
+                        continue
+                    text = clean(" ".join(filter(None, (el.findtext("title"), el.findtext("sub-title"),
+                                                        el.findtext("desc")))))
+                    if re.search(r" (NHL|HOCKEY|LNH) ", text):
+                        try:
+                            start = datetime.strptime(el.get("start", "").strip(), "%Y%m%d%H%M%S %z")
+                        except ValueError:
+                            start = None
+                        if start:
+                            progs.append([el.get("channel"), start.isoformat(), text])
+                    root.clear()
+        except (OSError, ET.ParseError, EOFError) as e:
+            print(f"VARNING: {f.name}: {e}")
+    tmp = EPG_INDEX_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"key": key, "progs": progs, "names": names}))
+    tmp.replace(EPG_INDEX_FILE)
+    epg_index.cache = (key, progs)
+    epg_names.cache = names
+    return progs
+
+
+epg_index.cache = None
+
+
+def epg_names():
+    """EPG-kanal-id -> kanalens namn i tablån (från samma genomläsning som epg_index)."""
+    epg_index()
+    return epg_names.cache or {}
+
+
+epg_names.cache = None
+
+
+def name_words(name):
+    """Kanalnamnets betydelsebärande ord (utan land, bildkvalitet och liknande)."""
+    return set(clean(re.sub(r"[\u1d00-\u1dbf\u2070-\u209f]+", " ", re.sub(r"^[A-Z]{2,4}\|", " ", name or ""))).split()) \
+        - {"HD", "FHD", "UHD", "4K", "SD", "RAW", "US", "CA", "TV", "THE"}
+
+
+def epg_programmes_at(game):
+    """[(kanal-id, text)] för NHL-program som börjar nära matchens start (sparas per match och tablå)."""
+    progs = epg_index()
+    key = (game["startTimeUTC"], id(progs))
+    if key not in epg_programmes_at.cache:
+        if epg_programmes_at.parsed is None or epg_programmes_at.parsed[0] is not progs:
+            epg_programmes_at.parsed = (progs, [(c, datetime.fromisoformat(a), t) for c, a, t in progs])
+        start = datetime.fromisoformat(game["startTimeUTC"].replace("Z", "+00:00"))
+        lo, hi = start - timedelta(minutes=EPG_BEFORE_MIN), start + timedelta(minutes=EPG_AFTER_MIN)
+        epg_programmes_at.cache[key] = [(c, t) for c, a, t in epg_programmes_at.parsed[1] if lo <= a <= hi]
+    return epg_programmes_at.cache[key]
+
+
+epg_programmes_at.cache, epg_programmes_at.parsed = {}, None
+
+
+def team_words(game):
+    return [clean(game[s]["commonName"]["default"]).strip() for s in ("awayTeam", "homeTeam")]
+
+
+def epg_channels_for(game):
+    """EPG-kanal-id:n vars tablå visar matchen: båda lagnamnen i ett NHL-program vid matchstart."""
+    words = team_words(game)
+    return list(dict.fromkeys(cid for cid, text in epg_programmes_at(game)
+                              if all(f" {w} " in text for w in words)))
+
+
+def epg_other_game(cid, game):
+    """Visar kanalen enligt sin tablå en annan NHL-match när den här börjar? (Två andra lag nämns, inget av
+    den här matchens.) Okänd eller allmän tablå ("NHL Hockey") räknas inte."""
+    if not cid:
+        return False
+    words = team_words(game)
+    for c, text in epg_programmes_at(game):
+        if c != cid or any(f" {w} " in text for w in words):
+            continue
+        if sum(f" {t} " in text for t in NHL_TEAMS) >= 2:
+            return True
+    return False
+
+
+def epg_streams(game, streams, cats):
+    """Leverantörens kanaler (bästa per EPG-kanal) vars tablå visar matchen."""
+    try:
+        filled = json.loads((SERVE / "epg_ids.json").read_text())
+    except (OSError, ValueError):
+        filled = {}
+    names = epg_names()
+    if epg_streams.by_epg is None or epg_streams.by_epg[0] is not streams:
+        by_epg = {}
+        for s in streams:
+            e = (s.get("epg_channel_id") or "").strip() or filled.get(str(s.get("stream_id")), "")
+            if e:
+                by_epg.setdefault(e, []).append(s)
+        epg_streams.by_epg = (streams, by_epg)
+    out = []
+    for cid in epg_channels_for(game):
+        want = name_words(names.get(cid, ""))
+        # Kopplingen tablå -> kanal är ibland fel hos leverantören eller i epg_ids.json (t.ex. NBC Sports
+        # Boston med Washingtons tablå), så kanalnamnet måste innehålla tablåkanalens namn.
+        cands = [s for s in epg_streams.by_epg[1].get(cid, [])
+                 if want and want <= name_words(s.get("name", ""))
+                 and re.match(r"^(US|CA|TV)\|", cats.get(s.get("category_id"), ""))
+                 and not re.search(r"PPV|PACKAGE", cats.get(s.get("category_id"), ""))]
+        if cands:
+            out.append(min(cands, key=lambda s: ("RAW" in clean(s["name"]), not archive_days(s), len(s["name"]))))
+    return out
+
+
+epg_streams.by_epg = None
+
+
 def broadcast_tv(game, tv):
     """Tv-kanalerna (poster ur tv-listan) som sänder matchen: rikstäckande först, sedan hemmalagets och
     bortalagets sportkanaler, lokala tv-stationer sist. Inom varje del gäller NHL:s ordning."""
@@ -372,9 +492,11 @@ def broadcast_tv(game, tv):
     out = []
     for b in sorted(game.get("tvBroadcasts", []), key=rank):
         out += [t for t in tv if broadcast_keys(game, b) & set(t["codes"]) and t not in out]
-    seen = verified()                            # bildkontrollen: visar kanalen en annan match nu?
-    return [t for t in out if not shows_other(t, game)
-            and seen.get(t["real"], (game["id"],))[0] == game["id"]][:MAX_TV]
+    return [t for t in out if not shows_other(t, game) and not epg_other_game(t.get("epg"), game)][:MAX_TV]
+
+
+def name_key(stream):
+    return " ".join(sorted(name_words(stream.get("name", ""))))
 
 
 def sources_for(game, streams, cats, tv=()):
@@ -382,12 +504,13 @@ def sources_for(game, streams, cats, tv=()):
     NHL anger dem, sedan matchströmmar som reserver."""
     by_id = {s["stream_id"]: s for s in streams}
     broadcast = [by_id[t["real"]] for t in broadcast_tv(game, tv) if t["real"] in by_id]
-    # Kanaler som bildkontrollen säkert (båda lagen) sett visa matchen, fast NHL:s lista eller namnet säger
-    # annat. Ett lag räcker inte för att lägga till, bara för att ta bort (i broadcast_tv).
-    known = {t["real"] for t in tv} | {s["stream_id"] for s in streams if in_pool(s.get("name", ""))}
-    for sid, (gid, sure) in verified().items():
-        if sure and gid == game["id"] and sid in known and sid in by_id and by_id[sid] not in broadcast:
-            broadcast.append(by_id[sid])
+    # Kanaler vars egen tablå visar matchen, fast NHL:s lista inte nämner dem (t.ex. regionala
+    # Sportsnet-kanaler, eller en nätverkskod som saknas i TV_CHANNELS).
+    have = {name_key(s) for s in broadcast}
+    for s in epg_streams(game, streams, cats):
+        if name_key(s) not in have:              # samma kanal i en annan version (RAW, FHD …) räknas inte
+            have.add(name_key(s))
+            broadcast.append(s)
     broadcast = broadcast[:MAX_TV]
     hits = [s for s in streams if carries_game(s.get("name", ""), cats.get(s.get("category_id"), ""), game)]
 
@@ -422,7 +545,7 @@ def short_source(stream, tv_codes=()):
     if tv_codes:                                   # tv-kanal: namnet utan land och bildkvalitet
         short = re.sub(r"^[A-Z]{2,4}\|\s*", "", name)
         short = re.sub(r"\s*\b(F?HD|UHD|4K)\b|[\u1d00-\u1dbf\u2070-\u209f]+", "", short).strip()
-        nice = {"SCRIPPS:FLA": "WSFL 39 MIAMI", "Utah16": "UTAH 16 (KUPX)", "KONG": "KONG SEATTLE", "KTVD": "KTVD DENVER"}
+        nice = {"MNMT2": "MONUMENTAL 2", "SCRIPPS:FLA": "WSFL 39 MIAMI", "Utah16": "UTAH 16 (KUPX)", "KONG": "KONG SEATTLE", "KTVD": "KTVD DENVER"}
         return nice.get(tv_codes[0]) or (short if len(short) <= 26 else tv_codes[0])
     up = name.upper()
     m = re.search(r"\(SN\+ (\d+)\)", up)
