@@ -173,7 +173,6 @@ def virtual_streams():
     # "RESERVKANALER". Saknas tv-kanal hamnar den bästa matchströmmen i "DAGENS MATCHER".
     for g in stored().get("games", []):
         names = g.get("labels") or g.get("sources") or [f'Ingen kanal hittad: {g["game"]}']
-        archive = g.get("archive", [])
         icons = g.get("icons", [])
         for v, name in enumerate(names[:MAX_SOURCES]):
             category = CATEGORY_ID if v < max(1, g.get("main", 1)) else CATEGORY_B
@@ -182,7 +181,9 @@ def virtual_streams():
                 "stream_id": virtual_id(g["slot"], v), "epg_channel_id": epg_id(g["slot"], v),
                 "stream_icon": (icons[v] if v < len(icons) else "") or NHL_LOGO,
                 "added": "0", "is_adult": 0, "category_id": category, "category_ids": [int(category)],
-                "custom_sid": "", "direct_source": "", **archive_fields(archive[v] if v < len(archive) else 0),
+                # Alltid catch-up: UHF hämtar sällan om kanallistan, och servern väljer vid uppspelning
+                # en kanal för matchen som har arkiv (resolve).
+                "custom_sid": "", "direct_source": "", **archive_fields(HISTORY_DAYS),
             })
     return out
 
@@ -192,7 +193,18 @@ def resolve(stream_id, when=None):
     NHL-dygnet, så att en match från i går spelas från kanalen som visade den."""
     data = stored()
     if when is not None and int(stream_id) < TV_BASE_ID:   # tv-kanalerna är alltid samma kanal
-        return data.get("history", {}).get(hockey_date(when), {}).get(str(stream_id))
+        day = hockey_date(when)
+        mapping = data.get("history", {}).get(day, {})
+        archive = data.get("history_archive", {}).get(day)
+        sid = str(stream_id)
+        if archive and not archive.get(sid):
+            # Kanalen saknar catch-up hos leverantören: ta matchens första kanal som har det.
+            slot = (int(stream_id) - BASE_ID) // 10
+            for v in range(MAX_SOURCES):
+                alt = str(virtual_id(slot, v))
+                if archive.get(alt) and alt in mapping:
+                    return mapping[alt]
+        return mapping.get(sid)
     return data.get("map", {}).get(str(stream_id))
 
 
@@ -729,10 +741,12 @@ def build(streams, cats, schedule=None):
     tv = find_tv(streams, cats)
     mapping, report = {t["id"]: t["real"] for t in tv}, []
     mapping = {str(k): v for k, v in mapping.items()}
+    archive = {}                                 # dygn catch-up per virtuell matchkanal
     for slot, game in enumerate(games[:MAX_GAMES], 1):
         sources, main = sources_for(game, streams, cats, tv)
         for v, s in enumerate(sources):
             mapping[str(virtual_id(slot, v))] = s["stream_id"]
+            archive[str(virtual_id(slot, v))] = archive_days(s)
         report.append({"slot": slot, "game": title_of(game), "start": game["startTimeUTC"],
                        "sources": [s["name"] for s in sources], "labels": [label_of(game, s, tv) for s in sources], "main": main, "archive": [archive_days(s) for s in sources],
                        "icons": [s.get("stream_icon") or "" for s in sources]})
@@ -740,7 +754,10 @@ def build(streams, cats, schedule=None):
     history = {d: m for d, m in stored().get("history", {}).items()
                if d >= (datetime.fromisoformat(today) - timedelta(days=HISTORY_DAYS)).date().isoformat()}
     history[today] = mapping
-    return {"date": today, "map": mapping, "games": report, "tv": tv, "history": history}
+    history_archive = {d: a for d, a in stored().get("history_archive", {}).items() if d in history}
+    history_archive[today] = archive
+    return {"date": today, "map": mapping, "games": report, "tv": tv, "history": history,
+            "history_archive": history_archive}
 
 
 def main():
