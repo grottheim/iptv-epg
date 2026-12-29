@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Svenska ligor (SHL, HockeyAllsvenskan, Allsvenskan i fotboll) som egna kanalgrupper, som NHL-kanalerna.
+"""Svenska ligor (SHL, HockeyAllsvenskan, Allsvenskan i fotboll) och världsmästerskapen i ishockey (JVM, VM,
+dam-VM) som egna kanalgrupper, som NHL-kanalerna.
 
 För varje dags matcher letas kanalerna upp som sänder dem:
 - tv-kanaler (TV4 Hockey, TV4 Sport Live …) via deras egen tablå, där matchen står med liga och arena
@@ -7,7 +8,8 @@ För varje dags matcher letas kanalerna upp som sänder dem:
 - matchströmmar hos leverantören (TV4 Play, Telia, Viaplay …) via lagnamnen i strömmens namn.
 
 Resultatet skrivs till serve/swe.json och används av mellanhanden (proxy.py) som för NHL.
-Spelschema: stats.swehockey.se (hockey) och ESPN (fotboll). Körs av nhl.py:s timer.
+Spelschema: stats.swehockey.se (hockey), ESPN (fotboll) och Wikipedia (världsmästerskapen, se vm.py).
+Körs av nhl.py:s timer.
 """
 import gzip
 import html
@@ -19,6 +21,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import vm
 from epgcommon import ROOT, UA
 from nhl import archive_days, archive_fields, clean, dates_in
 
@@ -37,7 +40,15 @@ LEAGUES = [
      "swehockey": "HockeyAllsvenskan", "epg_word": r"HOCKEY ?ALLSVENSKAN", "minutes": 150},
     {"key": "allsv", "name": "ALLSVENSKAN", "cat": "990013", "base": 994000000, "sport": "football",
      "espn": "swe.1", "epg_word": r"(?<!HOCKEY)(?<!HOCKEY )(?<!DAM)ALLSVENSKAN", "minutes": 120},
+    {"key": "jvm", "name": "JVM", "cat": "990014", "base": 995000000, "sport": "hockey", "minutes": 165,
+     "level": "jvm", "wiki": "{year} World Junior Ice Hockey Championships"},
+    {"key": "vm", "name": "VM", "cat": "990015", "base": 996000000, "sport": "hockey", "minutes": 165,
+     "level": "", "wiki": "{year} IIHF World Championship"},
+    {"key": "damvm", "name": "DAM-VM", "cat": "990016", "base": 997000000, "sport": "hockey", "minutes": 165,
+     "level": "dam", "wiki": "{year} IIHF Women's World Championship"},
 ]
+VM_MAX_TV, VM_MAX_RESERVES = 5, 4               # fler tv-kanaler för världsmästerskapen (SVT, TSN, RDS …)
+VM_SCHEDULE_MAX_AGE = 3600                      # slutspelets lag blir klara under turneringen
 # Ord i lagnamn som inte skiljer lagen åt.
 STOP = set("IF IFK FF HC SK IK HK IS BK AIF FC HF SC HOCKEY BOIS GIF FK SPORT CLUB KLUBB VIKINGS IBK".split())
 # Ord i arenanamn som inte skiljer arenorna åt.
@@ -113,12 +124,14 @@ def schedule(league):
     """Ligans matcher (cachade i serve/swe_schedule_<liga>.json)."""
     cache = SERVE / f'swe_schedule_{league["key"]}.json'
     try:
-        if time.time() - cache.stat().st_mtime < SCHEDULE_MAX_AGE:
+        if time.time() - cache.stat().st_mtime < (VM_SCHEDULE_MAX_AGE if league.get("wiki") else SCHEDULE_MAX_AGE):
             return json.loads(cache.read_text())
     except (OSError, ValueError):
         pass
     try:
-        if league.get("swehockey"):
+        if league.get("wiki"):
+            games = vm.schedule(league)
+        elif league.get("swehockey"):
             games = swehockey_schedule(league["swehockey"])
         else:
             today = datetime.fromisoformat(match_day())
@@ -161,7 +174,7 @@ def short(team):
 
 
 def title(g):
-    return f'{short(g["home"])} - {short(g["away"])}'
+    return g.get("title") or f'{short(g["home"])} - {short(g["away"])}'
 
 
 def has_team(text, team):
@@ -217,7 +230,8 @@ class SwedishEpg:
                                 data.setdefault(el.get("channel"), []).append((
                                     datetime.strptime(el.get("start"), "%Y%m%d%H%M%S %z"),
                                     datetime.strptime(el.get("stop"), "%Y%m%d%H%M%S %z"),
-                                    f'{el.findtext("title") or ""} {el.findtext("desc") or ""}'))
+                                    f'{el.findtext("title") or ""} {el.findtext("desc") or ""}',
+                                    f'{el.findtext("title") or ""} {el.findtext("sub-title") or ""}'))
                             except (TypeError, ValueError):
                                 pass
                         if el.tag in ("programme", "channel"):
@@ -260,7 +274,7 @@ def tv_for(g, league, tv, epg):
     places = venue_words(g)
     out = []
     for eid, s in tv.items():
-        for a, b, text in epg.get(eid, []):
+        for a, b, text, _ in epg.get(eid, []):
             if not (start - timedelta(minutes=100) <= a <= start + timedelta(minutes=45)):
                 continue
             up = clean(text)
@@ -286,13 +300,14 @@ def label(s, is_tv):
     name = s.get("name", "").strip()
     if is_tv:
         n = re.sub(r"^[A-Z]{2,4}\|\s*", "", name)
-        n = re.sub(r"\s*\b(F?HD|UHD|HEVC|4K)\b", "", n).replace("TV 4", "TV4").strip()
+        n = re.sub(r"\s*\b(F?HD|UHD|HEVC|4K)\b|[\u1d00-\u1dbf\u2070-\u209f]+", "", n).replace("TV 4", "TV4").strip()
         return n
     up = name.upper()
     for rx, txt in ((r"TV ?4 PLAY", "TV4 Play"), (r"PLAY\+", "Viaplay"), (r"VIAPLAY", "Viaplay"),
                     (r"TELIA ?(?:PLAY|F)?\s*(SE|NO|DK|FI)\b", "Telia {}"), (r"\bMAX\b", "Max"),
                     (r"DISCOVERY", "Discovery+"), (r"SVENSK HOCKEY", "Svensk Hockey"),
-                    (r"AFTONBLADET", "Aftonbladet"), (r"EXPRESSEN", "Expressen"), (r"DAZN", "DAZN"),
+                    (r"ESPN\+ (?:PPV )?(\d+)", "ESPN+ {}"), (r"SVT ?PLAY", "SVT Play"), (r"\bVG(?:TV)?\b", "VG"),
+                    (r"CA: SOCCER PPV", "PPV CA"), (r"AFTONBLADET", "Aftonbladet"), (r"EXPRESSEN", "Expressen"), (r"DAZN", "DAZN"),
                     (r"\((SE|NO|DK|FI|NL)\)", "Ström {}")):
         m = re.search(rx, up)
         if m:
@@ -309,10 +324,14 @@ def numbered(labels):
     return out
 
 
-def sources_for(g, league, streams, cats, tv, epg):
-    broadcast = tv_for(g, league, tv, epg)
-    hits = [s for s in streams if s not in broadcast
-            and carries(s.get("name", ""), cats.get(s.get("category_id"), ""), g, league)]
+def sources_for(g, league, streams, cats, tv, epg, games=()):
+    if league.get("wiki"):
+        broadcast = vm.tv_for(g, league, games, streams, cats, tv, epg, VM_MAX_TV)
+        hits = [s for s in streams if vm.carries(s.get("name", ""), g, league) and s not in broadcast]
+    else:
+        broadcast = tv_for(g, league, tv, epg)
+        hits = [s for s in streams if s not in broadcast
+                and carries(s.get("name", ""), cats.get(s.get("category_id"), ""), g, league)]
     hits.sort(key=lambda s: source_rank(s, cats))
     picked, used = [], set()
     for s in hits:                               # en per kategori först, så att reserverna är oberoende
@@ -320,7 +339,7 @@ def sources_for(g, league, streams, cats, tv, epg):
             used.add(s.get("category_id"))
             picked.append(s)
     picked += [s for s in hits if s not in picked]
-    return broadcast, picked[:MAX_RESERVES]
+    return broadcast, picked[:VM_MAX_RESERVES if league.get("wiki") else MAX_RESERVES]
 
 
 # ---------- byggen ----------
@@ -330,14 +349,18 @@ def build(streams, cats):
     epg = SwedishEpg.get(set(tv))
     day = match_day()
     old = stored()
-    data = {"date": day, "map": {}, "leagues": {}, "history": {}}
+    data = {"date": day, "map": {}, "leagues": {}, "history": {}, "history_archive": {}}
+    has_archive = {}                             # dygn catch-up per kanal i världsmästerskapen (se resolve)
     for league in LEAGUES:
         report = []
-        for slot, g in enumerate(games_on(schedule(league), day), 1):
-            broadcast, reserves = sources_for(g, league, streams, cats, tv, epg)
+        games = games_on(schedule(league), day)
+        for slot, g in enumerate(games, 1):
+            broadcast, reserves = sources_for(g, league, streams, cats, tv, epg, games)
             sources = broadcast + reserves
             for v, s in enumerate(sources):
                 data["map"][str(virtual_id(league, slot, v))] = s["stream_id"]
+                if league.get("wiki"):
+                    has_archive[str(virtual_id(league, slot, v))] = archive_days(s)
             report.append({"slot": slot, "game": title(g), "start": g["start"], "main": len(broadcast),
                            "labels": numbered([label(s, i < len(broadcast)) for i, s in enumerate(sources)]),
                            "sources": [s.get("name", "").strip() for s in sources],
@@ -347,6 +370,8 @@ def build(streams, cats):
     keep = (datetime.fromisoformat(day) - timedelta(days=HISTORY_DAYS)).date().isoformat()
     data["history"] = {d: m for d, m in old.get("history", {}).items() if d >= keep}
     data["history"][day] = data["map"]
+    data["history_archive"] = {d: a for d, a in old.get("history_archive", {}).items() if d >= keep}
+    data["history_archive"][day] = has_archive
     return data
 
 
@@ -381,19 +406,25 @@ def virtual_streams():
                     "stream_icon": (icons[v] if v < len(icons) else "") or "",
                     "added": "0", "is_adult": 0, "category_id": league["cat"],
                     "category_ids": [int(league["cat"])], "custom_sid": "", "direct_source": "",
-                    **archive_fields(archive[v] if v < len(archive) else 0),
+                    # Världsmästerskapen: alltid catch-up, som NHL; resolve() väljer en kanal som har arkiv.
+                    **archive_fields(HISTORY_DAYS if league.get("wiki") else archive[v] if v < len(archive) else 0),
                 })
     return out
 
 
 def owns(stream_id):
-    return 992000000 <= int(stream_id) < 995000000
+    return 992000000 <= int(stream_id) < 998000000
 
 
 def resolve(stream_id, when=None):
     data = stored()
     if when is not None:
-        return data.get("history", {}).get(match_day(when), {}).get(str(stream_id))
+        mapping = data.get("history", {}).get(match_day(when), {})
+        archive = data.get("history_archive", {}).get(match_day(when), {})
+        sid = str(stream_id)
+        if archive.get(sid) == 0:                # saknar catch-up: matchens första kanal som har det
+            sid = next((a for v in range(10) if archive.get(a := sid[:-1] + str(v))), sid)
+        return mapping.get(sid)
     return data.get("map", {}).get(str(stream_id))
 
 
@@ -405,9 +436,10 @@ def epg_elements():
     data = stored()
     for league in LEAGUES:
         games = schedule(league)
+        variants = VM_MAX_TV + VM_MAX_RESERVES if league.get("wiki") else MAX_TV + MAX_RESERVES
         icons = {g["slot"]: g.get("icons") or [] for g in data.get("leagues", {}).get(league["key"], [])}
         for slot in range(1, MAX_GAMES + 1):
-            for v in range(MAX_TV + MAX_RESERVES):
+            for v in range(variants):
                 ch = ET.Element("channel", {"id": epg_id(league, slot, v)})
                 ET.SubElement(ch, "display-name").text = epg_id(league, slot, v)
                 icon = icons.get(slot, [])[v] if v < len(icons.get(slot, [])) else ""
@@ -425,7 +457,10 @@ def epg_elements():
                     start = datetime.fromisoformat(g["start"])
                     stop = min(start + timedelta(minutes=league["minutes"]), day_end)
                     local = start.astimezone(SE_TZ)
-                    desc = f'{league["name"].title() if league["key"] != "shl" else "SHL"}: {g["home"]} - {g["away"]}' \
+                    name = league["name"] if league.get("wiki") or league["key"] == "shl" else league["name"].title()
+                    teams = g.get("title") or f'{g["home"]} - {g["away"]}'
+                    rnd = f', {g["round"].lower()}' if g.get("round") and g["round"] != teams else ""
+                    desc = f'{name}: {teams}{rnd}' \
                            f'{", " + g["venue"] if g["venue"] else ""}. {local:%a %d %b %H:%M} svensk tid.'
                     parts = [(day_start, start, f"{local:%H:%M} {title(g)}"), (start, stop, title(g)),
                              (stop, day_end, f"Slut: {title(g)}")]
@@ -434,7 +469,7 @@ def epg_elements():
                 for a, b, text in parts:
                     if b <= a:
                         continue
-                    for v in range(MAX_TV + MAX_RESERVES):
+                    for v in range(variants):
                         p = ET.Element("programme", {"start": a.strftime("%Y%m%d%H%M%S +0000"),
                                                      "stop": b.strftime("%Y%m%d%H%M%S +0000"),
                                                      "channel": epg_id(league, slot, v)})

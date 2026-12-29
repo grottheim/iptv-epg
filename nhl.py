@@ -125,6 +125,7 @@ LOCAL_TV = {"KONG", "KING", "KTVD", "KUSA", "KSTP", "KTTV", "Utah16", "KDFI", "S
 # match utan att NHL:s lista säger det, och för kanaler som enligt sin tablå visar en annan match.
 LOCAL_EPG_FILES = [SERVE / "epg" / "epg-us.xml.gz", SERVE / "epg" / "epg-ca.xml.gz"]
 EPG_INDEX_FILE = SERVE / "epg_nhl_index.json"
+EPG_INDEX_RX = r" (NHL|HOCKEY|LNH|IIHF) "        # IIHF: världsmästerskapen (vm.py)
 NHL_TEAMS = ["DUCKS", "BRUINS", "SABRES", "FLAMES", "HURRICANES", "BLACKHAWKS", "AVALANCHE", "BLUE JACKETS",
              "STARS", "RED WINGS", "OILERS", "PANTHERS", "KINGS", "WILD", "CANADIENS", "PREDATORS", "DEVILS",
              "ISLANDERS", "RANGERS", "SENATORS", "FLYERS", "PENGUINS", "SHARKS", "KRAKEN", "BLUES", "LIGHTNING",
@@ -358,7 +359,7 @@ def epg_index():
     """NHL-programmen i USA:s och Kanadas tablåer som [kanal-id, start (ISO), text], sparade per filernas
     ändringstid så att de stora filerna bara läses när de byggts om (två gånger per dygn)."""
     files = [f for f in LOCAL_EPG_FILES if f.exists()]
-    key = [[f.name, f.stat().st_mtime] for f in files]
+    key = [["urval", EPG_INDEX_RX]] + [[f.name, f.stat().st_mtime] for f in files]
     if epg_index.cache is not None and epg_index.cache[0] == key:
         return epg_index.cache[1]
     try:
@@ -387,7 +388,7 @@ def epg_index():
                         continue
                     text = clean(" ".join(filter(None, (el.findtext("title"), el.findtext("sub-title"),
                                                         el.findtext("desc")))))
-                    if re.search(r" (NHL|HOCKEY|LNH) ", text):
+                    if re.search(EPG_INDEX_RX, text):
                         try:
                             start = datetime.strptime(el.get("start", "").strip(), "%Y%m%d%H%M%S %z")
                         except ValueError:
@@ -424,19 +425,23 @@ def name_words(name):
 
 
 def epg_programmes_at(game):
-    """[(kanal-id, text)] för NHL-program som börjar nära matchens start (sparas per match och tablå)."""
+    """[(kanal-id, text)] för NHL-program som börjar nära matchens start."""
+    start = datetime.fromisoformat(game["startTimeUTC"].replace("Z", "+00:00"))
+    return epg_programmes_between(start - timedelta(minutes=EPG_BEFORE_MIN), start + timedelta(minutes=EPG_AFTER_MIN))
+
+
+def epg_programmes_between(lo, hi):
+    """[(kanal-id, text)] ur epg_index() för program som börjar i intervallet (sparas per tablå)."""
     progs = epg_index()
-    key = (game["startTimeUTC"], id(progs))
-    if key not in epg_programmes_at.cache:
-        if epg_programmes_at.parsed is None or epg_programmes_at.parsed[0] is not progs:
-            epg_programmes_at.parsed = (progs, [(c, datetime.fromisoformat(a), t) for c, a, t in progs])
-        start = datetime.fromisoformat(game["startTimeUTC"].replace("Z", "+00:00"))
-        lo, hi = start - timedelta(minutes=EPG_BEFORE_MIN), start + timedelta(minutes=EPG_AFTER_MIN)
-        epg_programmes_at.cache[key] = [(c, t) for c, a, t in epg_programmes_at.parsed[1] if lo <= a <= hi]
-    return epg_programmes_at.cache[key]
+    me = epg_programmes_between
+    if me.parsed is None or me.parsed[0] is not progs:
+        me.parsed, me.cache = (progs, [(c, datetime.fromisoformat(a), t) for c, a, t in progs]), {}
+    if (lo, hi) not in me.cache:
+        me.cache[lo, hi] = [(c, t) for c, a, t in me.parsed[1] if lo <= a <= hi]
+    return me.cache[lo, hi]
 
 
-epg_programmes_at.cache, epg_programmes_at.parsed = {}, None
+epg_programmes_between.cache, epg_programmes_between.parsed = {}, None
 
 
 def team_words(game):
@@ -466,24 +471,30 @@ def epg_other_game(cid, game):
 
 def epg_streams(game, streams, cats):
     """Leverantörens kanaler (bästa per EPG-kanal) vars tablå visar matchen."""
+    return streams_for_channels(epg_channels_for(game), streams, cats)
+
+
+def streams_for_channels(cids, streams, cats):
+    """Leverantörens bästa ström för varje EPG-kanal i USA:s och Kanadas tablåer."""
     try:
         filled = json.loads((SERVE / "epg_ids.json").read_text())
     except (OSError, ValueError):
         filled = {}
     names = epg_names()
-    if epg_streams.by_epg is None or epg_streams.by_epg[0] is not streams:
+    me = streams_for_channels
+    if me.by_epg is None or me.by_epg[0] is not streams:
         by_epg = {}
         for s in streams:
             e = (s.get("epg_channel_id") or "").strip() or filled.get(str(s.get("stream_id")), "")
             if e:
                 by_epg.setdefault(e, []).append(s)
-        epg_streams.by_epg = (streams, by_epg)
+        me.by_epg = (streams, by_epg)
     out = []
-    for cid in epg_channels_for(game):
+    for cid in cids:
         want = name_words(names.get(cid, ""))
         # Kopplingen tablå -> kanal är ibland fel hos leverantören eller i epg_ids.json (t.ex. NBC Sports
         # Boston med Washingtons tablå), så kanalnamnet måste innehålla tablåkanalens namn.
-        cands = [s for s in epg_streams.by_epg[1].get(cid, [])
+        cands = [s for s in me.by_epg[1].get(cid, [])
                  if want and want <= name_words(s.get("name", ""))
                  and re.match(r"^(US|CA|TV)\|", cats.get(s.get("category_id"), ""))
                  and not re.search(r"PPV|PACKAGE", cats.get(s.get("category_id"), ""))]
@@ -492,7 +503,7 @@ def epg_streams(game, streams, cats):
     return out
 
 
-epg_streams.by_epg = None
+streams_for_channels.by_epg = None
 
 
 def broadcast_tv(game, tv):
